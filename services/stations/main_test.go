@@ -10,70 +10,71 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/shevcov/evcharge/internal/messaging"
 )
-
-// тесты запускаются с компьютера, на котором подняты контейнеры
-const amqpURL = "amqp://evcharge:evcharge@localhost:5672/"
 
 // точка в центре Барнаула, от неё считаются расстояния
 const lat = 53.3474
 const lon = 83.7784
 
-var conn *amqp.Connection
+var ch *amqp.Channel
+var replies <-chan amqp.Delivery
+var replyQueue string
 
 // одно подключение к RabbitMQ на все тесты
 func TestMain(m *testing.M) {
-	var err error
-	conn, err = amqp.Dial(amqpURL)
+	// Из Docker обращаемся к rabbitmq, с компьютера к localhost.
+	amqpURL := os.Getenv("AMQP_URL")
+	if amqpURL == "" {
+		amqpURL = "amqp://evcharge:evcharge@localhost:5672/"
+	}
+	conn, err := amqp.Dial(amqpURL)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Пять тестов выполняются последовательно и используют одну очередь ответов.
+	ch, err = conn.Channel()
+	if err != nil {
+		log.Fatal(err)
+	}
+	q, err := ch.QueueDeclare("", false, true, true, false, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	replyQueue = q.Name
+	replies, err = ch.Consume(replyQueue, "", true, false, false, false, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
 
 	code := m.Run()
-
 	conn.Close()
 	os.Exit(code)
 }
 
-// отправляет запрос в stations.find и ждёт ответа
+// отправляет команду stations.find и ждёт ответа
 func call(t *testing.T, body []byte) findResponse {
+	t.Helper()
 	var resp findResponse
-
-	ch, err := conn.Channel()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ch.Close()
-
-	// временная очередь для ответа, удаляется вместе с каналом
-	q, err := ch.QueueDeclare("", false, true, true, false, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	msgs, err := ch.Consume(q.Name, "", true, false, false, false, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	corrID := strconv.FormatInt(time.Now().UnixNano(), 10)
 	msg := amqp.Publishing{
 		ContentType:   "application/json",
 		CorrelationId: corrID,
-		ReplyTo:       q.Name,
+		ReplyTo:       replyQueue,
 		Body:          body,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	err = ch.PublishWithContext(ctx, "", "stations.find", false, false, msg)
+	err := ch.PublishWithContext(ctx, messaging.CommandsExchange, messaging.StationsFind, false, false, msg)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	select {
-	case d := <-msgs:
+	case d := <-replies:
 		if d.CorrelationId != corrID {
 			t.Fatal("ответ на чужой запрос:", d.CorrelationId)
 		}

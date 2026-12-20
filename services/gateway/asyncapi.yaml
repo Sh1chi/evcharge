@@ -17,29 +17,69 @@ channels:
     messages:
       createRequest:
         $ref: '#/components/messages/createRequest'
+    bindings:
+      amqp:
+        is: routingKey
+        exchange:
+          name: evcharge.commands
+          type: direct
+          durable: true
+          autoDelete: false
   sessionsGet:
     address: sessions.get
     messages:
       idRequest:
         $ref: '#/components/messages/idRequest'
+    bindings:
+      amqp:
+        is: routingKey
+        exchange:
+          name: evcharge.commands
+          type: direct
+          durable: true
+          autoDelete: false
   sessionsFinish:
     address: sessions.finish
     messages:
       idRequest:
         $ref: '#/components/messages/idRequest'
+    bindings:
+      amqp:
+        is: routingKey
+        exchange:
+          name: evcharge.commands
+          type: direct
+          durable: true
+          autoDelete: false
   stationsList:
     address: stations.list
     messages:
       listRequest:
         $ref: '#/components/messages/listRequest'
+    bindings:
+      amqp:
+        is: routingKey
+        exchange:
+          name: evcharge.commands
+          type: direct
+          durable: true
+          autoDelete: false
   stationsStatus:
     address: stations.status
     messages:
       statusRequest:
         $ref: '#/components/messages/statusRequest'
+    bindings:
+      amqp:
+        is: routingKey
+        exchange:
+          name: evcharge.commands
+          type: direct
+          durable: true
+          autoDelete: false
   reply:
     address: null
-    description: Временная очередь gateway, создаётся на каждый запрос
+    description: Одна временная очередь на экземпляр gateway. Ответы сопоставляются с запросами по correlation_id
     messages:
       sessionResponse:
         $ref: '#/components/messages/sessionResponse'

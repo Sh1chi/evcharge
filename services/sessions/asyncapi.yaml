@@ -12,38 +12,18 @@ servers:
     protocolVersion: 0.9.1
 
 channels:
-  sessionsCreate:
-    address: sessions.create
+  sessionsCommands:
+    address: sessions.commands
     messages:
       createRequest:
         $ref: '#/components/messages/createRequest'
-    bindings:
-      amqp:
-        is: queue
-        queue:
-          name: sessions.create
-          durable: true
-  sessionsGet:
-    address: sessions.get
-    messages:
       idRequest:
         $ref: '#/components/messages/idRequest'
     bindings:
       amqp:
         is: queue
         queue:
-          name: sessions.get
-          durable: true
-  sessionsFinish:
-    address: sessions.finish
-    messages:
-      idRequest:
-        $ref: '#/components/messages/idRequest'
-    bindings:
-      amqp:
-        is: queue
-        queue:
-          name: sessions.finish
+          name: sessions.commands
           durable: true
   reply:
     address: null
@@ -58,10 +38,12 @@ channels:
         $ref: '#/components/messages/findRequest'
     bindings:
       amqp:
-        is: queue
-        queue:
-          name: stations.find
+        is: routingKey
+        exchange:
+          name: evcharge.commands
+          type: direct
           durable: true
+          autoDelete: false
   sessionsAssign:
     address: sessions.assign
     description: Сюда stations присылает найденную станцию
@@ -78,11 +60,12 @@ channels:
 operations:
   createSession:
     action: receive
+    x-routing-key: sessions.create
     channel:
-      $ref: '#/channels/sessionsCreate'
+      $ref: '#/channels/sessionsCommands'
     summary: Создать сессию со статусом searching и запустить поиск станции
     messages:
-      - $ref: '#/channels/sessionsCreate/messages/createRequest'
+      - $ref: '#/channels/sessionsCommands/messages/createRequest'
     reply:
       address:
         $ref: '#/components/replyAddresses/replyTo'
@@ -92,11 +75,12 @@ operations:
         - $ref: '#/channels/reply/messages/sessionResponse'
   getSession:
     action: receive
+    x-routing-key: sessions.get
     channel:
-      $ref: '#/channels/sessionsGet'
+      $ref: '#/channels/sessionsCommands'
     summary: Отдать статус сессии и назначенную станцию
     messages:
-      - $ref: '#/channels/sessionsGet/messages/idRequest'
+      - $ref: '#/channels/sessionsCommands/messages/idRequest'
     reply:
       address:
         $ref: '#/components/replyAddresses/replyTo'
@@ -106,11 +90,12 @@ operations:
         - $ref: '#/channels/reply/messages/sessionResponse'
   finishSession:
     action: receive
+    x-routing-key: sessions.finish
     channel:
-      $ref: '#/channels/sessionsFinish'
+      $ref: '#/channels/sessionsCommands'
     summary: Завершить сессию с назначенной станцией
     messages:
-      - $ref: '#/channels/sessionsFinish/messages/idRequest'
+      - $ref: '#/channels/sessionsCommands/messages/idRequest'
     reply:
       address:
         $ref: '#/components/replyAddresses/replyTo'

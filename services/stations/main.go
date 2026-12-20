@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/shevcov/evcharge/internal/messaging"
 )
 
 // запрос на поиск станции, присылает sessions
@@ -95,46 +96,20 @@ func main() {
 	}
 	defer ch.Close()
 
-	// durable, чтобы очередь пережила перезапуск RabbitMQ
-	q, err := ch.QueueDeclare("stations.find", true, false, false, false, nil)
+	if err := messaging.DeclareCommands(ch); err != nil {
+		log.Fatal(err)
+	}
+
+	commands, err := ch.Consume(messaging.StationsQueue, "", true, false, false, false, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	_, err = ch.QueueDeclare("stations.list", true, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	_, err = ch.QueueDeclare("stations.status", true, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	msgs, err := ch.Consume(q.Name, "", true, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	lists, err := ch.Consume("stations.list", "", true, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	statuses, err := ch.Consume("stations.status", "",
-		true, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// все очереди читаются в одной горутине, подключение к базе одно
 	go func() {
-		for {
-			select {
-			case d, ok := <-msgs:
-				if !ok {
-					return
-				}
+		for d := range commands {
+			log.Println("команда", d.RoutingKey)
+			switch d.RoutingKey {
+			case messaging.StationsFind:
 				resp := findStation(db, d.Body)
 				if resp.Error != "" {
 					log.Printf("сессия %d: %s", resp.SessionID, resp.Error)
@@ -143,21 +118,17 @@ func main() {
 						resp.SessionID, resp.StationID, resp.DistanceKM)
 				}
 				reply(ch, d, resp)
-			case d, ok := <-lists:
-				if !ok {
-					return
-				}
+			case messaging.StationsList:
 				reply(ch, d, listStations(db, d.Body))
-			case d, ok := <-statuses:
-				if !ok {
-					return
-				}
+			case messaging.StationsStatus:
 				reply(ch, d, setStatus(db, d.Body))
+			default:
+				log.Println("неизвестная команда", d.RoutingKey)
 			}
 		}
 	}()
 
-	log.Println("ожидание сообщений в очереди", q.Name)
+	log.Println("ожидание сообщений в", messaging.StationsQueue)
 
 	// ожидание SIGTERM от docker stop
 	quit := make(chan os.Signal, 1)

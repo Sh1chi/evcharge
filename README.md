@@ -31,3 +31,38 @@ POST http://localhost:8080/api/v1/sessions
 ```
 go test -v ./services/stations
 ```
+
+## Команды и ответы
+
+Примеры сессий и станций используют один обменник `evcharge.commands` типа
+`direct`. Отправитель указывает ключ команды. По привязке ключа RabbitMQ
+выбирает очередь, а сервис по `d.RoutingKey` выбирает функцию.
+
+| Отправитель | Ключ | Очередь | Функция |
+|---|---|---|---|
+| gateway | sessions.create | sessions.commands | createSession |
+| gateway | sessions.get | sessions.commands | getSession |
+| gateway | sessions.finish | sessions.commands | finishSession |
+| sessions | stations.find | stations.commands | findStation |
+| gateway | stations.list | stations.commands | listStations |
+| gateway | stations.status | stations.commands | setStatus |
+
+Например, просмотр и завершение сессии передают одинаковый JSON
+`{"session_id":1}`. Разницу между ними задают ключи `sessions.get`
+и `sessions.finish`. Каждый экземпляр sessions умеет обработать обе
+команды, поэтому при запуске ещё одного экземпляра он подписывается
+на ту же очередь. Каждую доставку получает один потребитель.
+
+Для ответов у каждого экземпляра gateway одна временная очередь. Её имя
+передаётся в `reply_to`, номер запроса в `correlation_id`. Обработчик HTTP
+ждёт ответ в своём канале Go. Если время ожидания вышло, поздний ответ
+игнорируется.
+
+Поиск станции выполняется асинхронно. При создании сессии gateway получает
+статус `searching`. Результат поиска приходит в `sessions.assign`.
+Сервис sessions обновляет запись по `session_id`. Статус можно узнать
+запросом `GET /api/v1/sessions/{id}`.
+
+Привязки объявляются при запуске в `internal/messaging/commands.go`.
+В AsyncAPI канал отправителя соответствует ключу, канал получателя —
+очереди. В операции получения ключ записан в `x-routing-key`.

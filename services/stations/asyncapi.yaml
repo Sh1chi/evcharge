@@ -12,38 +12,20 @@ servers:
     protocolVersion: 0.9.1
 
 channels:
-  stationsFind:
-    address: stations.find
+  stationsCommands:
+    address: stations.commands
     messages:
       findRequest:
         $ref: '#/components/messages/findRequest'
-    bindings:
-      amqp:
-        is: queue
-        queue:
-          name: stations.find
-          durable: true
-  stationsList:
-    address: stations.list
-    messages:
       listRequest:
         $ref: '#/components/messages/listRequest'
-    bindings:
-      amqp:
-        is: queue
-        queue:
-          name: stations.list
-          durable: true
-  stationsStatus:
-    address: stations.status
-    messages:
       statusRequest:
         $ref: '#/components/messages/statusRequest'
     bindings:
       amqp:
         is: queue
         queue:
-          name: stations.status
+          name: stations.commands
           durable: true
   reply:
     address: null
@@ -59,11 +41,12 @@ channels:
 operations:
   findStation:
     action: receive
+    x-routing-key: stations.find
     channel:
-      $ref: '#/channels/stationsFind'
+      $ref: '#/channels/stationsCommands'
     summary: Найти ближайшую свободную станцию с нужным разъёмом и мощностью
     messages:
-      - $ref: '#/channels/stationsFind/messages/findRequest'
+      - $ref: '#/channels/stationsCommands/messages/findRequest'
     reply:
       address:
         $ref: '#/components/replyAddresses/replyTo'
@@ -73,11 +56,12 @@ operations:
         - $ref: '#/channels/reply/messages/findResponse'
   listStations:
     action: receive
+    x-routing-key: stations.list
     channel:
-      $ref: '#/channels/stationsList'
+      $ref: '#/channels/stationsCommands'
     summary: Отдать список станций, все или с нужным разъёмом
     messages:
-      - $ref: '#/channels/stationsList/messages/listRequest'
+      - $ref: '#/channels/stationsCommands/messages/listRequest'
     reply:
       address:
         $ref: '#/components/replyAddresses/replyTo'
@@ -87,11 +71,12 @@ operations:
         - $ref: '#/channels/reply/messages/listResponse'
   setStatus:
     action: receive
+    x-routing-key: stations.status
     channel:
-      $ref: '#/channels/stationsStatus'
+      $ref: '#/channels/stationsCommands'
     summary: Отметить станцию свободной или занятой
     messages:
-      - $ref: '#/channels/stationsStatus/messages/statusRequest'
+      - $ref: '#/channels/stationsCommands/messages/statusRequest'
     reply:
       address:
         $ref: '#/components/replyAddresses/replyTo'

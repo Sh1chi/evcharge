@@ -8,10 +8,13 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/shevcov/evcharge/internal/messaging"
 )
 
 // тело запроса POST /api/v1/sessions
@@ -44,6 +47,26 @@ type serviceReply struct {
 }
 
 var conn *amqp.Connection
+var replyQueue string
+var nextID atomic.Uint64
+
+// Каждому ожидающему HTTP-запросу соответствует свой канал Go.
+var pending = make(map[string]chan []byte)
+var pendingMu sync.Mutex
+
+func readReplies(replies <-chan amqp.Delivery) {
+	for d := range replies {
+		pendingMu.Lock()
+		response := pending[d.CorrelationId]
+		delete(pending, d.CorrelationId)
+		pendingMu.Unlock()
+
+		// После таймаута запрос уже удалён.
+		if response != nil {
+			response <- d.Body
+		}
+	}
+}
 
 // POST /api/v1/sessions
 func createSessionHandler(w http.ResponseWriter, r *http.Request) {
@@ -54,7 +77,7 @@ func createSessionHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := call("sessions.create", req)
+	body, err := call(r.Context(), messaging.SessionsCreate, req)
 	if err != nil {
 		log.Println("нет ответа от sessions:", err)
 		http.Error(w, "сервис сессий не отвечает", http.StatusGatewayTimeout)
@@ -71,7 +94,7 @@ func getSessionHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := call("sessions.get", idRequest{SessionID: id})
+	body, err := call(r.Context(), messaging.SessionsGet, idRequest{SessionID: id})
 	if err != nil {
 		log.Println("нет ответа от sessions:", err)
 		http.Error(w, "сервис сессий не отвечает", http.StatusGatewayTimeout)
@@ -88,7 +111,7 @@ func finishSessionHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := call("sessions.finish", idRequest{SessionID: id})
+	body, err := call(r.Context(), messaging.SessionsFinish, idRequest{SessionID: id})
 	if err != nil {
 		log.Println("нет ответа от sessions:", err)
 		http.Error(w, "сервис сессий не отвечает", http.StatusGatewayTimeout)
@@ -101,7 +124,7 @@ func finishSessionHandler(w http.ResponseWriter, r *http.Request) {
 func listStationsHandler(w http.ResponseWriter, r *http.Request) {
 	req := listRequest{Connector: r.URL.Query().Get("connector")}
 
-	body, err := call("stations.list", req)
+	body, err := call(r.Context(), messaging.StationsList, req)
 	if err != nil {
 		log.Println("нет ответа от stations:", err)
 		http.Error(w, "сервис станций не отвечает", http.StatusGatewayTimeout)
@@ -126,7 +149,7 @@ func setStatusHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	req.StationID = id
 
-	body, err := call("stations.status", req)
+	body, err := call(r.Context(), messaging.StationsStatus, req)
 	if err != nil {
 		log.Println("нет ответа от stations:", err)
 		http.Error(w, "сервис станций не отвечает", http.StatusGatewayTimeout)
@@ -149,53 +172,47 @@ func writeReply(w http.ResponseWriter, body []byte, okCode, errCode int) {
 	w.Write(body)
 }
 
-// отправляет запрос в очередь queue и ждёт ответа
-func call(queue string, req any) ([]byte, error) {
+// Ответ может прийти сразу после публикации, поэтому сначала регистрируем запрос.
+func call(ctx context.Context, key string, req any) ([]byte, error) {
 	ch, err := conn.Channel()
 	if err != nil {
 		return nil, err
 	}
 	defer ch.Close()
 
-	// временная очередь для ответа, удаляется вместе с каналом
-	q, err := ch.QueueDeclare("", false, true, true, false, nil)
-	if err != nil {
-		return nil, err
-	}
+	corrID := strconv.FormatUint(nextID.Add(1), 10)
+	response := make(chan []byte, 1)
+	pendingMu.Lock()
+	pending[corrID] = response
+	pendingMu.Unlock()
+	defer func() {
+		pendingMu.Lock()
+		delete(pending, corrID)
+		pendingMu.Unlock()
+	}()
 
-	msgs, err := ch.Consume(q.Name, "", true, false, false, false, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	corrID := strconv.FormatInt(time.Now().UnixNano(), 10)
 	body, _ := json.Marshal(req)
 	msg := amqp.Publishing{
 		ContentType:   "application/json",
 		CorrelationId: corrID,
-		ReplyTo:       q.Name,
+		ReplyTo:       replyQueue,
 		Body:          body,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	err = ch.PublishWithContext(ctx, "", queue, false, false, msg)
+	err = ch.PublishWithContext(ctx, messaging.CommandsExchange, key, false, false, msg)
 	if err != nil {
 		return nil, err
 	}
-	log.Println("запрос отправлен в", queue, "ожидание ответа")
+	log.Println("отправлена команда", key, "correlation_id", corrID)
 
-	for {
-		select {
-		case d := <-msgs:
-			if d.CorrelationId != corrID {
-				continue
-			}
-			return d.Body, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	select {
+	case body := <-response:
+		return body, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -206,6 +223,27 @@ func main() {
 		log.Fatal(err)
 	}
 	defer conn.Close()
+
+	ch, err := conn.Channel()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer ch.Close()
+	if err := messaging.DeclareCommands(ch); err != nil {
+		log.Fatal(err)
+	}
+
+	// Одна временная очередь ответов на весь экземпляр gateway.
+	q, err := ch.QueueDeclare("", false, true, true, false, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	replyQueue = q.Name
+	replies, err := ch.Consume(replyQueue, "", true, false, false, false, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	go readReplies(replies)
 
 	http.HandleFunc("POST /api/v1/sessions", createSessionHandler)
 	http.HandleFunc("GET /api/v1/sessions/{id}", getSessionHandler)

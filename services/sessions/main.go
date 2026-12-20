@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/shevcov/evcharge/internal/messaging"
 )
 
 // запрос на создание сессии, присылает gateway
@@ -107,79 +108,50 @@ func main() {
 	}
 	defer ch.Close()
 
-	q, err := ch.QueueDeclare("sessions.create", true, false, false, false, nil)
+	if err := messaging.DeclareCommands(ch); err != nil {
+		log.Fatal(err)
+	}
+
+	// Ответ на stations.find приходит отдельно от команд.
+	_, err = ch.QueueDeclare(messaging.AssignmentQueue, true, false, false, false, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	// объявляем и здесь, чтобы сообщения не пропали, если stations ещё не запущен
-	_, err = ch.QueueDeclare("stations.find", true, false, false, false, nil)
+	// По одному неподтверждённому сообщению на потребителя.
+	if err := ch.Qos(1, 0, false); err != nil {
+		log.Fatal(err)
+	}
+
+	commands, err := ch.Consume(messaging.SessionsQueue, "", false, false, false, false, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	found, err := ch.Consume(messaging.AssignmentQueue, "", false, false, false, false, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	// сюда stations присылает найденную станцию
-	_, err = ch.QueueDeclare("sessions.assign", true, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	_, err = ch.QueueDeclare("sessions.get", true, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	_, err = ch.QueueDeclare("sessions.finish", true, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// не больше одного неподтверждённого сообщения за раз
-	err = ch.Qos(1, 0, false)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	msgs, err := ch.Consume(q.Name, "", false, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	found, err := ch.Consume("sessions.assign", "", false, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	gets, err := ch.Consume("sessions.get", "", false, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	finishes, err := ch.Consume("sessions.finish", "",
-		false, false, false, false, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	// все очереди читаются в одной горутине, подключение к базе одно
+	// Обе очереди читаются в одной горутине, подключение к базе одно.
 	go func() {
 		for {
 			select {
-			case d, ok := <-msgs:
+			case d, ok := <-commands:
 				if !ok {
 					return
 				}
-				reply(ch, d, createSession(db, ch, d.Body))
-			case d, ok := <-gets:
-				if !ok {
-					return
+				log.Println("команда", d.RoutingKey)
+				switch d.RoutingKey {
+				case messaging.SessionsCreate:
+					reply(ch, d, createSession(db, ch, d.Body))
+				case messaging.SessionsGet:
+					reply(ch, d, getSession(db, d.Body))
+				case messaging.SessionsFinish:
+					reply(ch, d, finishSession(db, d.Body))
+				default:
+					log.Println("неизвестная команда", d.RoutingKey)
+					d.Reject(false)
 				}
-				reply(ch, d, getSession(db, d.Body))
-			case d, ok := <-finishes:
-				if !ok {
-					return
-				}
-				reply(ch, d, finishSession(db, d.Body))
 			case d, ok := <-found:
 				if !ok {
 					return
@@ -190,7 +162,7 @@ func main() {
 		}
 	}()
 
-	log.Println("ожидание сообщений в очереди", q.Name)
+	log.Println("ожидание сообщений в", messaging.SessionsQueue, "и", messaging.AssignmentQueue)
 
 	// ожидание SIGTERM от docker stop
 	quit := make(chan os.Signal, 1)
@@ -249,13 +221,13 @@ func createSession(db *pgx.Conn, ch *amqp.Channel, body []byte) sessionResponse 
 	findBody, _ := json.Marshal(find)
 	msg := amqp.Publishing{
 		ContentType: "application/json",
-		ReplyTo:     "sessions.assign",
+		ReplyTo:     messaging.AssignmentQueue,
 		Body:        findBody,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err = ch.PublishWithContext(ctx, "", "stations.find", false, false, msg)
+	err = ch.PublishWithContext(ctx, messaging.CommandsExchange, messaging.StationsFind, false, false, msg)
 	if err != nil {
 		log.Println("не удалось отправить запрос в stations:", err)
 	}
